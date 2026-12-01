@@ -568,10 +568,94 @@ def detect_copied_rows(t: TidyTable, min_cells=3, min_distinct=3, min_bits=6.0):
     return flags
 
 
+_DERIVED_LEVEL = __import__("re").compile(r"\b(ratio|reduction|speed-?up|improvement|gap|delta|difference)\b", __import__("re").I)
+
+
+def detect_grid_outliers(t: TidyTable, z_cut=6.0, min_rows=3, min_cols=3, min_fill=0.7,
+                         max_flags=1, min_range_frac=0.15):
+    """Flag a cell that stands out from what its own row and its own column predict.
+
+    A table of methods by datasets (or settings by metrics) has no numeric axis, so the
+    per-series checks above never look at it, and only a gross value is caught by the
+    whole-table pass. Here the table is fitted with a row effect plus a column effect (Tukey's
+    median polish, which a single bad cell cannot bend), and a cell is flagged when what is left
+    after both effects are removed is far larger than the typical leftover. A weak baseline or an
+    easy dataset is absorbed by its row or column effect, so only a cell that is odd for both
+    stands out. At most `max_flags` cells are reported, so a table that is simply irregular is
+    left alone."""
+    flags = []
+    names = list(t.axes)
+    if len(names) != 2:
+        return flags
+    a0, a1 = names
+    rows = [x for x in t.levels(a0) if not (isinstance(x, str) and _DERIVED_LEVEL.search(x))]
+    cols = [x for x in t.levels(a1) if not (isinstance(x, str) and _DERIVED_LEVEL.search(x))]
+    if len(rows) < min_rows or len(cols) < min_cols:
+        return flags
+    keep_r, keep_c = set(rows), set(cols)
+    cell = {}
+    for r in t.rows:
+        v = r.get("value")
+        if not is_num(v):
+            continue
+        key = (r.get(a0), r.get(a1))
+        if key[0] not in keep_r or key[1] not in keep_c:
+            continue
+        if key in cell:
+            return flags
+        cell[key] = v
+    if len(cell) < min_fill * len(rows) * len(cols):
+        return flags
+    vals = list(cell.values())
+    rng = max(vals) - min(vals)
+    if rng <= 0:
+        return flags
+    scale_vals, is_log = _logspace_if_wide(vals)
+    if is_log:
+        cell_t = {k: math.log10(v) for k, v in cell.items()}
+        rng_t = max(cell_t.values()) - min(cell_t.values())
+    else:
+        cell_t, rng_t = dict(cell), rng
+    res = dict(cell_t)
+    for _ in range(10):
+        for rr in rows:
+            keys = [(rr, c) for c in cols if (rr, c) in res]
+            if keys:
+                m = median([res[k] for k in keys])
+                for k in keys:
+                    res[k] -= m
+        for c in cols:
+            keys = [(rr, c) for rr in rows if (rr, c) in res]
+            if keys:
+                m = median([res[k] for k in keys])
+                for k in keys:
+                    res[k] -= m
+    rv = list(res.values())
+    center = median(rv)
+    mad = median([abs(x - center) for x in rv])
+    sd = max(1.4826 * mad, 0.01 * rng_t)
+    out = [(abs(x - center) / sd, k) for k, x in res.items()
+           if abs(x - center) / sd > z_cut and abs(x - center) > min_range_frac * rng_t]
+    if not out or len(out) > max_flags:
+        return flags
+    for z, k in sorted(out, reverse=True):
+        coords = {a0: k[0], a1: k[1]}
+        v = cell[k]
+        flags.append(Flag(
+            type="point_outlier", table=t.name, axis=None, coords=coords,
+            detail={"value": v, "mode": "grid_residual", "log_scale": is_log, "z": round(z, 1)},
+            strength=float(z), support=1.0,
+            suggestion=f"{t.metric_name} {v:g} at {coords} is far from what its row and column predict "
+                       f"({z:.1f} robust SDs after both are removed) \u2014 you may want to investigate.",
+        ))
+    return flags
+
+
 ALL_DETECTORS = [
     detect_numeric_jumps, detect_win_reversals,
     detect_monotonicity, detect_cat_exceptions, detect_duplicates_and_flatness,
     detect_copied_rows,
+    detect_grid_outliers,
 ]
 
 
@@ -861,7 +945,7 @@ ALL_DETECTORS.append(detect_level_shifts)
 
 
 # ---------------------------------------------------------------- T7
-def detect_point_outliers(t: TidyTable, z_thresh=3.5, min_points=5):
+def detect_point_outliers(t: TidyTable, z_thresh=3.5, min_points=5, whole_sd=8.0, whole_range=0.5):
     """Flag a SINGLE point that sits far from its peers (the advisor's 'one against the majority').
 
     Two modes along each numeric axis (per entity/held-fixed slice):
@@ -1092,8 +1176,8 @@ def detect_point_outliers(t: TidyTable, z_thresh=3.5, min_points=5):
             # gross = far beyond the core by robust-SDs AND a big fraction of the whole range
             outside = []
             for i, ev in enumerate(ys_eval):
-                far_sd = scale > 0 and abs(ev - core_center) / scale > 8.0
-                far_rng = abs(ev - core_center) > 0.5 * data_range
+                far_sd = scale > 0 and abs(ev - core_center) / scale > whole_sd
+                far_rng = abs(ev - core_center) > whole_range * data_range
                 if far_sd and far_rng:
                     outside.append(i)
             if len(outside) == 1:
