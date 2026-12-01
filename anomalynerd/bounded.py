@@ -5,12 +5,12 @@ from dataclasses import asdict
 from pathlib import Path
 from . import detectors
 from .model import Flag,is_num
-from .analyze import score,is_pathological,_suppress_index_axis,_suppress_jumps_adjacent_to_outliers
+from .analyze import score,is_pathological,_suppress_index_axis,_suppress_jumps_adjacent_to_outliers,_drop_duplicate_outliers
 
 DETECTORS = ('detect_numeric_jumps','detect_win_reversals','detect_monotonicity',
              'detect_cat_exceptions','detect_duplicates_and_flatness','detect_copied_rows','detect_level_shifts',
-             'detect_point_outliers','detect_trends')
-VERSION = 'bounded-v2'
+             'detect_point_outliers','detect_grid_outliers','detect_trends')
+VERSION = 'bounded-v3'
 
 def _subprocess_main():
     """Importable worker entry point; never re-import the caller's __main__."""
@@ -141,5 +141,5 @@ def run_bounded(table,seconds=4.0,checkpoint_dir=None,expect_flat=None):
         results.append(record)
         flags.extend(Flag(**f) for f in record.get('flags',[]))
     idx=detectors.index_like_axes(table)
-    flags=_suppress_index_axis(flags,idx);flags=_suppress_jumps_adjacent_to_outliers(flags)
+    flags=_suppress_index_axis(flags,idx);flags=_suppress_jumps_adjacent_to_outliers(flags);flags=_drop_duplicate_outliers(flags)
     return score(flags),results
