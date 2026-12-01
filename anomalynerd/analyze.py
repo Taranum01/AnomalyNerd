@@ -86,6 +86,21 @@ def _suppress_index_axis(flags, index_axes):
     return kept
 
 
+def _drop_duplicate_outliers(flags):
+    """A cell found by both the grid check and another outlier check is reported once."""
+    seen = {}
+    for f in flags:
+        if f.type == "point_outlier" and f.detail.get("mode") != "grid_residual":
+            seen.setdefault(round(float(f.detail.get("value", 0.0)), 6), []).append(f)
+    out = []
+    for f in flags:
+        if f.type == "point_outlier" and f.detail.get("mode") == "grid_residual" \
+                and round(float(f.detail.get("value", 0.0)), 6) in seen:
+            continue
+        out.append(f)
+    return out
+
+
 def _suppress_jumps_adjacent_to_outliers(flags):
     """A jump whose step lands on an already-flagged point_outlier is just that outlier seen
     from the neighbor view — drop it to avoid double-reporting (Newcomb's -44 / -2)."""
@@ -141,9 +156,11 @@ def analyze(t: TidyTable, expected_monotonic: dict | None = None, expect_flat: l
     flags += detectors.detect_copied_rows(t)
     flags += detectors.detect_level_shifts(t, expect_flat=expect_flat)
     flags += detectors.detect_point_outliers(t)
+    flags += detectors.detect_grid_outliers(t)
     flags += detectors.detect_trends(t, index_axes=idx, expect_flat=expect_flat)
     flags = _suppress_index_axis(flags, idx)
     flags = _suppress_jumps_adjacent_to_outliers(flags)
+    flags = _drop_duplicate_outliers(flags)
     for note in detectors.drain_notes():
         print(f"  [note] {note}")
     return score(flags)
