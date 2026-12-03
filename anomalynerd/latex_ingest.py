@@ -22,6 +22,14 @@ from .pdf_ingest import ExtractedTable   # reuse the same status container
 
 
 
+def _read_text(file) -> str:
+    """Read a source file as UTF-8, falling back to Latin-1 for older arXiv sources."""
+    try:
+        return file.read_text(encoding="utf-8")
+    except UnicodeError:
+        return file.read_text(encoding="latin-1")
+
+
 def expand_project(path: str, max_depth=20, max_bytes=5_000_000):
     """Expand local input/include only; never execute TeX or escape the project root."""
     root = Path(path).resolve().parent
@@ -35,8 +43,8 @@ def expand_project(path: str, max_depth=20, max_bytes=5_000_000):
         if len(stack) >= max_depth:
             issues.append(f"include depth exceeded: {file.relative_to(root)}"); return ""
         try:
-            text = file.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
+            text = _read_text(file)
+        except OSError:
             issues.append(f"unreadable include: {file.relative_to(root)}"); return ""
         budget[0] += len(text.encode())
         if budget[0] > max_bytes:
@@ -74,7 +82,7 @@ def _split_cells(row):
 
 # ----------------------------------------------------------------- latex cleaning
 _COMMENT = re.compile(r"(?<!\\)%.*")
-_TABULAR = re.compile(r"\\begin\{(tabular|tabularx|array|longtable)\}(.*?)\\end\{\1\}", re.S)
+_TABULAR = re.compile(r"\\begin\{(tabular|tabularx|array|longtable|deluxetable\*?)\}(.*?)\\end\{\1\}", re.S)
 _CAPTION = re.compile(r"\\caption\*?\{", re.S)
 
 
@@ -202,6 +210,32 @@ def _parse_tabular(body: str):
     return header, rows
 
 
+def _deluxetable_to_tabular(body: str):
+    """Turn an AASTeX deluxetable body into (tabular body, caption).
+
+    The column spec comes first, the header sits in \\tablehead{...} as \\colhead cells, and
+    the rows sit between \\startdata and \\enddata.
+    """
+    caption = ""
+    m = re.search(r"\\tablecaption\s*\{", body)
+    if m:
+        content, _ = _balanced_braces(body, m.end() - 1)
+        caption = _clean_cell(content)[:80]
+    head = ""
+    m = re.search(r"\\tablehead\s*\{", body)
+    if m:
+        content, _ = _balanced_braces(body, m.end() - 1)
+        head = re.sub(r"\\(?:colhead|multicolumn\{\d+\}\{[^}]*\}\{)?", lambda x: x.group(0) if x.group(0).startswith("\\multicolumn") else "", content)
+        head = re.sub(r"\\colhead\s*\{([^{}]*)\}", r"\1", content)
+    data = re.search(r"\\startdata(.*?)\\enddata", body, re.S)
+    data = data.group(1) if data else ""
+    data = data.replace("\\nodata", "---")
+    data = re.sub(r"\\tablebreak|\\cutinhead\s*\{[^}]*\}|\\sidehead\s*\{[^}]*\}", "", data)
+    spec = body.lstrip()
+    spec = spec[:_balanced_braces(spec, 0)[1] + 1] if spec.startswith("{") else "{c}"
+    return spec + head + " \\\\ " + data, caption
+
+
 def _numeric_fraction(values) -> float:
     """Share of the non-empty values that parse as numbers."""
     vals = [v for v in values if v.strip() != ""]
@@ -257,12 +291,15 @@ def parse_latex(path_or_text: str) -> LatexParse:
     for m in _TABULAR.finditer(tex):
         body = m.group(2)
         extraction_error = None
+        deluxe_caption = ""
+        if m.group(1).startswith("deluxetable"):
+            body, deluxe_caption = _deluxetable_to_tabular(body)
         try:
             header, rows = _parse_tabular(body)
         except ValueError as exc:
             header, rows = [], []
             extraction_error = str(exc)
-        caption = _caption_before(tex, m.start())
+        caption = deluxe_caption or _caption_before(tex, m.start())
         et = ExtractedTable(page=0, index_on_page=idx,
                             n_rows=len(rows), n_cols=len(header) if header else 0,
                             status="skipped")
@@ -273,7 +310,7 @@ def parse_latex(path_or_text: str) -> LatexParse:
         if included:
             project_root = Path(path_or_text).resolve().parent
             for relative in sorted(set(included)):
-                original = _strip_comments((project_root / relative).read_text(encoding="utf-8"))
+                original = _strip_comments(_read_text(project_root / relative))
                 for match in re.finditer(re.escape(m.group(0)), original):
                     et.source_locations.append({"file":relative,"line":original[:match.start()].count("\n")+1})
         et.source_location_status = "exact" if len(et.source_locations)==1 else "ambiguous_or_unmapped"
