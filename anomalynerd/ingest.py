@@ -23,7 +23,9 @@ _LOWER_BETTER = ("rmse", "mae", "mse", "error", "err", "loss", "runtime", "time"
 _LOWER_BETTER_WORDS = set(_LOWER_BETTER) | {"errors", "ppl", "perplexity", "wer", "cer", "fid"}
 _HIGHER_BETTER_SUBSTR = ("accuracy", "acc", "auc", "f1", "precision", "recall", "score")
 _HIGHER_BETTER_WORDS = {"bleu", "rouge", "pass", "top", "map", "miou", "iou", "em"}
-_MISSING_TOKENS = {"", "--", "-", "n/a", "na", "nan", "none", "null"}
+_MISSING_TOKENS = {"", "--", "-", "---", "\u2014", "\u2013", "...", "\u2026", "n/a", "na", "nan", "none", "null", "nd", "n.d.", "\\nodata"}
+# A footnote mark after a number ("-1.8^a", "0.42^{b}", "3.1^\\dagger", "12.0*") is not part of the value.
+_FOOTNOTE = re.compile(r"(?:\^\{?(?:[a-zA-Z]{1,2}|\\dagger|\\ddagger|\\star|\*+|\u2020|\u2021)\}?|\*+|[\u2020\u2021])$")
 
 _ORDER_LEXICON = [
     ["low", "medium", "med", "high"],
@@ -43,6 +45,8 @@ def _parse_number(s: str):
         return MISSING
     t2 = s.strip().replace(",", "").replace("%", "")
     t2 = t2.replace("−", "-")  # unicode minus
+    if re.match(r"^[+-]?(?:\d|\.\d)", t2):
+        t2 = _FOOTNOTE.sub("", t2).strip()
 
     # Scientific notation appears in papers as 8x10^3, 8×10^{-3}, or
     # 8 \times 10^{-3}. Normalize those forms before the float parse. LaTeX cleaning can
