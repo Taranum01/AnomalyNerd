@@ -39,6 +39,9 @@ def score(flags: list[Flag]) -> list[Flag]:
             hi = False; med = not f.detail.get("uncertainty_column")
         elif f.type == "unit_mismatch":
             hi = True; med = True
+        elif f.type == "arithmetic":
+            # two printed numbers that cannot both be right
+            hi = True; med = True
         elif f.type == "point_outlier":
             if f.detail.get("column_scale"):
                 hi = med = False   # whole column on its own scale: listed, but not HIGH/MEDIUM
@@ -154,6 +157,7 @@ def analyze(t: TidyTable, expected_monotonic: dict | None = None, expect_flat: l
     flags += detectors.detect_cat_exceptions(t)
     flags += detectors.detect_duplicates_and_flatness(t)
     flags += detectors.detect_copied_rows(t)
+    flags += detectors.detect_shared_values(t)
     flags += detectors.detect_level_shifts(t, expect_flat=expect_flat)
     flags += detectors.detect_point_outliers(t)
     flags += detectors.detect_grid_outliers(t)
