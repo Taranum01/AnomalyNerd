@@ -258,6 +258,13 @@ def _analyze_parse(path, parse, expect_flat, source_kind="pdf", detector_seconds
             unit_flags = score(_unit_mismatches(t))
             if unit_flags:
                 res.table_flags.setdefault((page, t.index_on_page, 0), []).extend(unit_flags)
+            try:
+                from .arithmetic import arithmetic_checks
+                arith_flags = score(arithmetic_checks(t))
+            except Exception:
+                arith_flags = []
+            if arith_flags:
+                res.table_flags.setdefault((page, t.index_on_page, 0), []).extend(arith_flags)
             have = {f.detail.get("target") for k, fl in res.table_flags.items()
                     if tuple(k[:2]) == (page, t.index_on_page) for f in fl
                     if f.detail.get("kind") == "row_copy"}
