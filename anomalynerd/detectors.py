@@ -568,6 +568,93 @@ def detect_copied_rows(t: TidyTable, min_cells=3, min_distinct=3, min_bits=6.0):
     return flags
 
 
+def _decimals(v):
+    text = f"{v:.10g}"
+    return len(text.split(".")[1]) if "." in text and "e" not in text else 0
+
+
+def _poisson_tail_log10(k, mu):
+    """log10 of P(X >= k) for X ~ Poisson(mu), computed from the leading terms."""
+    import math
+    if mu <= 0:
+        return -math.inf if k > 0 else 0.0
+    terms = [math.exp(-mu + i * math.log(mu) - math.lgamma(i + 1)) for i in range(k, k + 60)]
+    total = sum(terms)
+    return math.log10(total) if total > 0 else -300.0
+
+
+def detect_shared_values(t: TidyTable, min_group=6, min_shared=4, min_share=0.3, alpha=1e-3):
+    """Flag two groups of repeated measurements that share several identical numbers.
+
+    Raw measurements are listed several to a group (one value per animal, subject or run). A
+    block of values pasted from one group into another leaves the same numbers in both, though
+    not necessarily in the same position. For every pair of groups that each hold at least
+    `min_group` values, count the distinct numbers they have in common, leaving out values that
+    half the groups (and at least three) hold, which are design levels. A pair is flagged when it shares at least
+    `min_shared` numbers, at least `min_share` of the smaller group, and chance would give
+    that overlap with probability below `alpha` divided by the number of pairs (Bonferroni).
+    Under chance each value of one group matches one of the other with probability: the other
+    group's size times the printed resolution over the pair's joint spread. A table with one
+    value per combination of its axes, the usual results table, has no groups of repeated
+    measurements and is left alone."""
+    from collections import defaultdict
+    names = list(t.axes)
+    if not names:
+        return []
+    groups = defaultdict(list)
+    for r in t.rows:
+        v = r.get("value")
+        if is_num(v):
+            groups[tuple(r.get(n) for n in names)].append(v)
+    big = {k: vs for k, vs in groups.items() if len(vs) >= min_group}
+    if len(big) < 2:
+        return []
+    flags, keys = [], list(big)
+    sets = {k: {round(v, 6) for v in big[k]} for k in keys}
+    # A value that half the groups (and at least three) hold is a design level (a dose, a year, an x grid), not a copy.
+    design = set()
+    if len(keys) >= 3:
+        tally = defaultdict(int)
+        for k in keys:
+            for v in sets[k]:
+                tally[v] += 1
+        design = {v for v, c in tally.items() if c >= max(3, 0.5 * len(keys))}
+    import math
+    cut = math.log10(alpha / (len(keys) * (len(keys) - 1) / 2))
+    for x in range(len(keys)):
+        for y in range(x + 1, len(keys)):
+            ka, kb = keys[x], keys[y]
+            if any(_is_placeholder(z) for z in ka + kb):
+                continue
+            sa, sb = sets[ka] - design, sets[kb] - design
+            common = sorted(sa & sb)
+            if len(common) < min_shared or len(common) < min_share * min(len(sa), len(sb)):
+                continue
+            # Chance of the overlap: each value of one group lands on a value of the other with
+            # probability (other group's size x printed resolution / joint spread).
+            joint = big[ka] + big[kb]
+            span = max(joint) - min(joint)
+            if span <= 0:
+                continue
+            dec = max(_decimals(v) for v in big[ka] + big[kb])
+            expected = len(sa) * len(sb) * (10.0 ** (-dec)) / span
+            log_p = _poisson_tail_log10(len(common), expected)
+            if log_p > cut:
+                continue
+            bits = -log_p
+            la, lb = " / ".join(map(str, ka)), " / ".join(map(str, kb))
+            flags.append(Flag(
+                type="duplicate", table=t.name, axis=" / ".join(names),
+                coords={n: v for n, v in zip(names, kb)},
+                detail={"kind": "shared_values", "group_a": la, "group_b": lb,
+                        "values": common, "of_values": min(len(sa), len(sb)), "bits": round(bits, 1)},
+                strength=float(len(common)), support=len(common) / min(len(sa), len(sb)),
+                suggestion=f"{lb} and {la} share {len(common)} identical values "
+                           f"({', '.join(f'{v:g}' for v in common[:6])}) \u2014 check for copy/paste.",
+            ))
+    return flags
+
+
 _DERIVED_LEVEL = __import__("re").compile(r"\b(ratio|reduction|speed-?up|improvement|gap|delta|difference)\b", __import__("re").I)
 
 
@@ -655,6 +742,7 @@ ALL_DETECTORS = [
     detect_numeric_jumps, detect_win_reversals,
     detect_monotonicity, detect_cat_exceptions, detect_duplicates_and_flatness,
     detect_copied_rows,
+    detect_shared_values,
     detect_grid_outliers,
 ]
 
