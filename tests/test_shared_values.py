@@ -37,3 +37,40 @@ def test_shared_design_levels_are_not_flagged(tmp_path):
     doses = [1, 2, 5, 10, 20, 50]
     t = _write(tmp_path, {("a", "x"): doses, ("b", "x"): doses, ("c", "x"): doses})
     assert detect_shared_values(t) == []
+
+
+def _raw(tmp_path, rows):
+    path = tmp_path / "subjects.csv"
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["colony", "subject", "time"])
+        w.writerows(rows)
+    return read_csv(str(path), metric_col="time")
+
+
+def test_raw_data_with_subject_ids_is_grouped_by_colony(tmp_path):
+    import random
+    rng = random.Random(1)
+    rows = []
+    for c in "ABCD":
+        for s in range(10):
+            for _ in range(2):
+                rows.append([c, f"{c}{s}", round(rng.uniform(0, 600), 2)])
+    pasted = [r[2] for r in rows if r[0] == "A"][:8]
+    k = 0
+    for r in rows:
+        if r[0] == "C" and k < 8:
+            r[2] = pasted[k]; k += 1
+    flags = detect_shared_values(_raw(tmp_path, rows))
+    assert len(flags) == 1
+    assert {flags[0].detail["group_a"], flags[0].detail["group_b"]} == {"A", "C"}
+
+
+def test_values_the_column_repeats_anyway_are_not_flagged(tmp_path):
+    import math, random
+    rng = random.Random(2)
+    rows = []
+    for c in "AB":
+        for s in range(30):
+            rows.append([c, f"{c}{s}", round(math.log(rng.randint(5, 15)), 5)])
+    assert detect_shared_values(_raw(tmp_path, rows)) == []

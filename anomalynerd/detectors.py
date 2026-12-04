@@ -583,8 +583,10 @@ def _poisson_tail_log10(k, mu):
     return math.log10(total) if total > 0 else -300.0
 
 
-def detect_shared_values(t: TidyTable, min_group=6, min_shared=4, min_share=0.3, alpha=1e-3):
-    """Flag two groups of repeated measurements that share several identical numbers.
+def _shared_values_by(t: TidyTable, names, min_group=6, min_shared=4, min_share=0.3, alpha=1e-3):
+    """Core of detect_shared_values for one choice of grouping axes.
+
+Flag two groups of repeated measurements that share several identical numbers.
 
     Raw measurements are listed several to a group (one value per animal, subject or run). A
     block of values pasted from one group into another leaves the same numbers in both, though
@@ -597,8 +599,7 @@ def detect_shared_values(t: TidyTable, min_group=6, min_shared=4, min_share=0.3,
     group's size times the printed resolution over the pair's joint spread. A table with one
     value per combination of its axes, the usual results table, has no groups of repeated
     measurements and is left alone."""
-    from collections import defaultdict
-    names = list(t.axes)
+    from collections import Counter, defaultdict
     if not names:
         return []
     groups = defaultdict(list)
@@ -611,6 +612,10 @@ def detect_shared_values(t: TidyTable, min_group=6, min_shared=4, min_share=0.3,
         return []
     flags, keys = [], list(big)
     sets = {k: {round(v, 6) for v in big[k]} for k in keys}
+    every = [v for vs in big.values() for v in vs]
+    count_all = Counter(round(v, 6) for vs in groups.values() for v in vs)
+    n_all = sum(count_all.values())
+    proportion = bool(every) and sum(1 for v in every if 0.0 <= v <= 1.0) >= 0.95 * len(every)
     # A value that half the groups (and at least three) hold is a design level (a dose, a year, an x grid), not a copy.
     design = set()
     if len(keys) >= 3:
@@ -627,7 +632,7 @@ def detect_shared_values(t: TidyTable, min_group=6, min_shared=4, min_share=0.3,
             if any(_is_placeholder(z) for z in ka + kb):
                 continue
             sa, sb = sets[ka] - design, sets[kb] - design
-            common = sorted(sa & sb)
+            common = sorted(v for v in sa & sb if not (proportion and _small_fraction(v)))
             if len(common) < min_shared or len(common) < min_share * min(len(sa), len(sb)):
                 continue
             # Chance of the overlap: each value of one group lands on a value of the other with
@@ -638,6 +643,16 @@ def detect_shared_values(t: TidyTable, min_group=6, min_shared=4, min_share=0.3,
                 continue
             dec = max(_decimals(v) for v in big[ka] + big[kb])
             expected = len(sa) * len(sb) * (10.0 ** (-dec)) / span
+            # Values the column repeats anyway (log counts, rounded scores) coincide more often
+            # than the printed resolution suggests. Each shared value's chance of appearing in
+            # both groups is estimated from how often it occurs in the rest of the column, after
+            # removing one occurrence in each of the two groups, so a value pasted once from one
+            # group into the other adds nothing to its own estimate.
+            for v in common:
+                c = count_all[v] - 2
+                if c > 0 and n_all > 2:
+                    f = c / (n_all - 2)
+                    expected += (1 - (1 - f) ** len(big[ka])) * (1 - (1 - f) ** len(big[kb]))
             log_p = _poisson_tail_log10(len(common), expected)
             if log_p > cut:
                 continue
@@ -652,6 +667,73 @@ def detect_shared_values(t: TidyTable, min_group=6, min_shared=4, min_share=0.3,
                 suggestion=f"{lb} and {la} share {len(common)} identical values "
                            f"({', '.join(f'{v:g}' for v in common[:6])}) \u2014 check for copy/paste.",
             ))
+    return flags
+
+
+def _small_fraction(v, max_den=20):
+    """True when v is a/b for some b <= max_den, to the printed precision (a share of a small count)."""
+    from fractions import Fraction
+    dec = _decimals(v)
+    f = Fraction(v).limit_denominator(max_den)
+    return abs(float(f) - v) <= 0.5 * 10.0 ** (-dec) + 1e-12
+
+
+def detect_shared_values(t: TidyTable, min_group=6, min_shared=4, min_share=0.3, alpha=1e-3,
+                         max_levels=100, max_pair_groups=200):
+    """Flag two groups of repeated measurements that share several identical numbers.
+
+    Raw measurements are listed several to a group (one value per animal, subject or run). A
+    block of values pasted from one group into another leaves the same numbers in both, though
+    not necessarily in the same position. The groups are the combinations of the table's axes.
+    In a raw data file each subject has its own identifier (a column with at least 30 levels and
+    at most 10 rows each), so those combinations hold one or a few values each; then the groups are formed instead from each categorical column that splits
+    the rows into at most `max_levels` groups of `min_group` or more values on average (a
+    colony, a treatment, a site), and from each pair of such columns with at most
+    `max_pair_groups` combinations. The cutoff is divided by the number of groupings tried.
+    For every pair of groups, count the distinct numbers they have in common, leaving out values
+    that half the groups (and at least three) hold, which are design levels, and, in a column of
+    proportions (95% of values in [0, 1]), values that are a fraction with a denominator of at most 20, which coincide by
+    chance. A pair is flagged when it shares at least `min_shared` numbers, at least
+    `min_share` of the smaller group, and chance would give that overlap with probability below
+    `alpha` divided by the number of pairs (Bonferroni). Under chance each value of one group
+    matches one of the other with probability: the other group's size times the printed
+    resolution over the pair's joint spread. A table with one value per combination of its axes,
+    the usual results table, has no groups of repeated measurements and is left alone."""
+    from collections import Counter
+    names = list(t.axes)
+    if not names:
+        return []
+    sizes = Counter(tuple(r.get(n) for n in names) for r in t.rows if is_num(r.get("value")))
+    if sum(1 for c in sizes.values() if c >= min_group) >= 2:
+        return _shared_values_by(t, names, min_group, min_shared, min_share, alpha)
+    n = sum(sizes.values())
+    # only a raw data file: some column names a subject, with at least 30 levels and at most
+    # 10 rows each, so a results table of methods by datasets is never regrouped
+    if not any(getattr(ax, "kind", "") != "numeric" and len(t.levels(a)) >= 30 and n / len(t.levels(a)) <= 10
+               for a, ax in t.axes.items()):
+        return []
+    cand = []
+    for a, ax in t.axes.items():
+        if getattr(ax, "kind", "") == "numeric":
+            continue
+        L = len(t.levels(a))
+        if 2 <= L <= max_levels and n / L >= min_group:
+            cand.append((a, L))
+    groupings = [[a] for a, _ in cand]
+    for i in range(len(cand)):
+        for j in range(i + 1, len(cand)):
+            if cand[i][1] * cand[j][1] <= max_pair_groups and n / (cand[i][1] * cand[j][1]) >= min_group:
+                groupings.append([cand[i][0], cand[j][0]])
+    if not groupings:
+        return []
+    flags, seen = [], set()
+    for g in groupings:
+        for f in _shared_values_by(t, g, min_group, min_shared, min_share, alpha / len(groupings)):
+            key = frozenset(f.detail.get("values", []))
+            if key in seen:
+                continue
+            seen.add(key)
+            flags.append(f)
     return flags
 
 

@@ -147,7 +147,9 @@ def analyze(t: TidyTable, expected_monotonic: dict | None = None, expect_flat: l
     # PDF/LaTeX report already lists such tables under "what could not be checked".
     """Run every detector on a table and return the scored flags. Returns an empty list when the table looks like a garbled parse."""
     if is_pathological(t):
-        return []
+        # a raw data file (one row per subject) trips the axis gate; only the shared-values
+        # check, which compares groups rather than every level combination, still applies
+        return score(detectors.detect_shared_values(t))
 
     idx = detectors.index_like_axes(t)
     flags = []
