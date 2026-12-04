@@ -24,6 +24,8 @@ def score(flags: list[Flag]) -> list[Flag]:
         elif f.type == "cat_exception":
             # support is fraction the rule holds; higher support + fewer fails = higher priority
             hi = sup >= 0.9; med = sup >= 0.75
+        elif f.type == "duplicate" and f.detail.get("kind") == "column_copy":
+            hi = True; med = True
         elif f.type == "duplicate" and f.detail.get("kind") == "row_copy":
             # a copied row: weighed by how unlikely the matching numbers are by chance
             bits = f.detail.get("bits", 0.0)

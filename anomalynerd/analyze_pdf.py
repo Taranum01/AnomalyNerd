@@ -152,6 +152,134 @@ def _copied_rows_raw(table, min_cells=3, min_distinct=3, min_bits=6.0):
     return flags
 
 
+def _replicate_copies(table, min_cells=3, min_distinct=3, min_bits=6.0, max_rows=20000):
+    """Look for replicate rows that repeat each other's measurements.
+
+    Replicates are rows whose text cells are all the same (same species and treatment, say)
+    and that carry no replicate number. Such rows are skipped by the named-row check, because
+    their label is not unique. Some columns repeat within a group by design, such as a value
+    measured once per subject and written on each of its rows; a column is treated that way
+    when it is equal in at least half of all replicate pairs of the table, and is left out.
+    A pair is flagged when it shares at least `min_cells` of the remaining numbers, at least
+    60% of those both rows have, `min_distinct` different values, and `min_bits` powers of ten
+    of evidence against a coincidence, weighed as in detect_copied_rows; a value that a tenth
+    of its column holds (a floor, a cap, a default) adds no evidence."""
+    from collections import defaultdict
+    from .model import Flag
+    from .detectors import _coincidence_bits
+    rows = [[str(c) for c in r] for r in (table.rows or [])]
+    if len(rows) < 2 or len(rows) > max_rows:
+        return []
+    width = max(len(r) for r in rows)
+    num = {}
+    for i, r in enumerate(rows):
+        for j, c in enumerate(r):
+            m = _RAW_NUMBER.match(c)
+            if m:
+                num[(i, j)] = m.group(1)
+    groups = defaultdict(list)
+    for i, r in enumerate(rows):
+        label = tuple(c.strip() for j, c in enumerate(r) if (i, j) not in num)
+        if any(label):
+            groups[label].append(i)
+    pairs = [(a, b) for g in groups.values() if 2 <= len(g) <= 50
+             for x, a in enumerate(g) for b in g[x + 1:]]
+    if not pairs:
+        return []
+    by_design = set()
+    for j in range(width):
+        both = [(a, b) for a, b in pairs if (a, j) in num and (b, j) in num]
+        if both and sum(1 for a, b in both if float(num[(a, j)]) == float(num[(b, j)])) >= 0.5 * len(both):
+            by_design.add(j)
+    col_vals = defaultdict(list)
+    for (i, j), txt in num.items():
+        col_vals[j].append(float(txt))
+    flags = []
+    for a, b in pairs:
+        both = [j for j in range(width) if j not in by_design and (a, j) in num and (b, j) in num]
+        same = [j for j in both if float(num[(a, j)]) == float(num[(b, j)])]
+        if len(same) < min_cells or len(same) < 0.6 * len(both):
+            continue
+        vals = [float(num[(a, j)]) for j in same]
+        if len(set(vals)) < min_distinct:
+            continue
+        bits = 0.0
+        for j in same:
+            txt = num[(a, j)]
+            v = float(txt)
+            # a value a tenth of the column holds is a floor, a cap or a default (a trial stopped
+            # at 600 s, a count of zero); rows that share it are not evidence of a copy
+            others = sum(1 for w in col_vals[j] if w == v) - 2   # not counting the pair itself
+            if len(col_vals[j]) > 2 and others >= 0.1 * (len(col_vals[j]) - 2):
+                continue
+            dec = len(txt.split(".")[1]) if "." in txt else 0
+            spread = max(col_vals[j]) - min(col_vals[j]) if len(col_vals[j]) >= 2 else 0.0
+            bits += _coincidence_bits(col_vals[j], v, spread, dec)
+        if bits < min_bits:
+            continue
+        lab = " / ".join(c for c in next(k for k, g in groups.items() if a in g) if c)
+        flags.append(Flag(
+            type="duplicate", table=f"table {getattr(table, 'index_on_page', 0)}", axis="row",
+            coords={"row": f"{lab} (rows {a + 1} and {b + 1})"},
+            detail={"kind": "row_copy", "copied_from": f"row {a + 1}", "target": f"row {b + 1}",
+                    "values": vals, "of_cells": len(both), "bits": round(bits, 1)},
+            strength=float(len(same)), support=len(same) / len(both),
+            suggestion=f"rows {a + 1} and {b + 1} ({lab}) repeat {len(same)} of {len(both)} measurements "
+                       f"exactly ({', '.join(f'{v:g}' for v in vals[:6])}) \u2014 check for copy/paste.",
+        ))
+    return flags
+
+
+def _copied_columns(table, min_rows=20, min_distinct=10):
+    """Flag two columns whose numbers are identical on every row where both have one.
+
+    Counts or design columns can repeat each other; to count, both columns must hold at least
+    `min_rows` shared numbers with at least `min_distinct` different values, and neither may be
+    a running index (a constant step from row to row). The comparison is exact and runs in time
+    linear in the table, so it also covers tables too long for the row-by-row checks."""
+    from collections import defaultdict
+    from .model import Flag
+    rows = [[str(c) for c in r] for r in (table.rows or [])]
+    header = list(table.header or [])
+    if len(rows) < min_rows:
+        return []
+    width = max(len(r) for r in rows)
+    cols = {}
+    for j in range(width):
+        vals = {}
+        for i, r in enumerate(rows):
+            if j < len(r):
+                m = _RAW_NUMBER.match(r[j])
+                if m:
+                    vals[i] = float(m.group(1))
+        if len(vals) >= min_rows and len(set(vals.values())) >= min_distinct:
+            seq = [vals[i] for i in sorted(vals)]
+            steps = {round(b - a, 9) for a, b in zip(seq, seq[1:])}
+            if len(steps) > 1:
+                cols[j] = vals
+    sig = defaultdict(list)
+    for j, vals in cols.items():
+        sig[tuple(sorted(vals.items()))[:min_rows]].append(j)
+    flags = []
+    names = lambda j: (header[j] if j < len(header) and str(header[j]).strip() else f"column {j + 1}")
+    for cand in sig.values():
+        for x in range(len(cand)):
+            for y in range(x + 1, len(cand)):
+                a, b = cand[x], cand[y]
+                shared = set(cols[a]) & set(cols[b])
+                if len(shared) >= min_rows and all(cols[a][i] == cols[b][i] for i in shared):
+                    flags.append(Flag(
+                        type="duplicate", table=f"table {getattr(table, 'index_on_page', 0)}", axis="column",
+                        coords={"column": names(b)},
+                        detail={"kind": "column_copy", "copied_from": names(a), "target": names(b),
+                                "rows": len(shared)},
+                        strength=float(len(shared)), support=1.0,
+                        suggestion=f"{names(b)} repeats {names(a)} exactly on all {len(shared)} rows "
+                                   f"\u2014 check for copy/paste.",
+                    ))
+    return flags
+
+
 def _has_fused_cells(table):
     """True when a cell still holds two separate numbers after repair, so rows are misaligned."""
     from .pdf_ingest import is_fused
@@ -278,6 +406,12 @@ def _analyze_parse(path, parse, expect_flat, source_kind="pdf", detector_seconds
                 copy_flags = []
             if copy_flags:
                 res.table_flags.setdefault((page, t.index_on_page, 0), []).extend(copy_flags)
+            try:
+                more = score(_replicate_copies(t) + _copied_columns(t))
+            except Exception:
+                more = []
+            if more:
+                res.table_flags.setdefault((page, t.index_on_page, 0), []).extend(more)
         elif t.status == "non_table":
             # metadata/cover-sheet/prose block mis-detected as a table: not a results table,
             # so drop it silently (counted below) rather than cluttering "could not check".
