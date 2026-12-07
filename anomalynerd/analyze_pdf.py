@@ -280,6 +280,61 @@ def _copied_columns(table, min_rows=20, min_distinct=10):
     return flags
 
 
+_GENE_LIKE = _re.compile(r"^[A-Za-z][A-Za-z0-9._-]{1,14}(?:\s*[/;,|]\s*[A-Za-z][A-Za-z0-9._-]{1,14})*$")
+_MONTHS = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
+_AS_DATE = _re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}(?: 00:00:00)?|\d{1,2}[- ](?:%s)[a-z]*|(?:%s)[a-z]*[- ]\d{1,2}(?:[- ]\d{2,4})?)$" % (_MONTHS, _MONTHS),
+    _re.I)
+_AS_SERIAL = _re.compile(r"^\d{5}$")
+_AS_FLOAT = _re.compile(r"^\d\.\d+E\+\d+$", _re.I)
+
+
+def _gene_name_conversions(table, min_cells=20, min_gene_share=0.9, max_bad_share=0.1):
+    """Flag a spreadsheet's conversion of gene symbols into dates or numbers.
+
+    Spreadsheets read SEPT2 as 2 September, MARCH1 as 1 March, DEC1 as 1 December, and
+    2310009E13 as a floating-point number, and a file saved afterwards holds the converted
+    value. In a column of gene symbols, a cell that is a date (or a month-and-day text such as
+    1-Mar or Sep-02), a five-digit serial number that is a date from 1995 to 2030, or a number in scientific
+    notation is such a conversion. A column counts as a gene column when at least `min_cells` cells are filled and
+    at least 90% of the cells that are not converted look like symbols (a letter first, letters
+    and digits after, at most 15 characters, and not a date), or lists of symbols joined by /, ;
+    or a comma (GNAS/GNASAS); at most 10% of its cells may be
+    converted, otherwise the column is a column of dates by design."""
+    from .model import Flag
+    rows = [[str(c) for c in r] for r in (table.rows or [])]
+    header = list(table.header or [])
+    flags = []
+    if len(rows) < min_cells:
+        return flags
+    width = max(len(r) for r in rows)
+    for j in range(width):
+        cells = [(i, r[j].strip()) for i, r in enumerate(rows) if j < len(r) and r[j].strip()]
+        if len(cells) < min_cells:
+            continue
+        # a serial number counts only if it is a date between 1995 and 2030 (serials 34700 to
+        # 47500), the years in which the gene lists were typed; other five-digit numbers are IDs
+        bad = [(i, c) for i, c in cells if _AS_DATE.match(c) or _AS_FLOAT.match(c)
+               or (_AS_SERIAL.match(c) and 34700 <= int(c) <= 47500)]
+        good = [(i, c) for i, c in cells if (i, c) not in bad]
+        if not bad or len(bad) > max_bad_share * len(cells):
+            continue
+        symbols = [c for _, c in good if _GENE_LIKE.match(c) and not _AS_DATE.match(c) and any(ch.isalpha() for ch in c)]
+        if len(good) == 0 or len(symbols) < min_gene_share * len(good):
+            continue
+        name = header[j] if j < len(header) and str(header[j]).strip() else f"column {j + 1}"
+        for i, c in bad:
+            flags.append(Flag(
+                type="gene_name_conversion", table=f"table {getattr(table, 'index_on_page', 0)}", axis="column",
+                coords={"column": name, "row": i + 1},
+                detail={"value": c, "column_symbols": len(symbols), "converted": len(bad)},
+                strength=1.0, support=1.0,
+                suggestion=f"{name} row {i + 1} is '{c}' in a column of gene symbols; a spreadsheet may have "
+                           f"turned a gene name (SEPT, MARCH, DEC and similar) into a date or number.",
+            ))
+    return flags
+
+
 def _has_fused_cells(table):
     """True when a cell still holds two separate numbers after repair, so rows are misaligned."""
     from .pdf_ingest import is_fused
@@ -407,7 +462,7 @@ def _analyze_parse(path, parse, expect_flat, source_kind="pdf", detector_seconds
             if copy_flags:
                 res.table_flags.setdefault((page, t.index_on_page, 0), []).extend(copy_flags)
             try:
-                more = score(_replicate_copies(t) + _copied_columns(t))
+                more = score(_replicate_copies(t) + _copied_columns(t) + _gene_name_conversions(t))
             except Exception:
                 more = []
             if more:
