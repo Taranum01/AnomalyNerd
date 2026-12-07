@@ -41,6 +41,8 @@ def score(flags: list[Flag]) -> list[Flag]:
             hi = False; med = not f.detail.get("uncertainty_column")
         elif f.type == "unit_mismatch":
             hi = True; med = True
+        elif f.type == "gene_name_conversion":
+            hi = True; med = True
         elif f.type == "arithmetic":
             # two printed numbers that cannot both be right
             hi = True; med = True
