@@ -335,6 +335,71 @@ def _gene_name_conversions(table, min_cells=20, min_gene_share=0.9, max_bad_shar
     return flags
 
 
+def _sentinel_codes(table, min_values=30, min_count=5, min_share=0.005, max_share=0.35, far_sd=3.5):
+    """Flag a number that stands for a missing value (0, -1, 99, 999, -999, 9999, ...).
+
+    Datasets often write "no value" as a number. In a column of measurements it shows up as one
+    value that repeats and lies far from everything else: 0 among blood pressures near 70, -200
+    among sensor readings between 0 and 3000, 9999 among temperatures. A column is checked when
+    at least `min_values` of its cells are numbers and at least 95% of its non-empty cells are
+    numbers. Its most common value v is flagged when v is a code-like number (0, or an integer
+    or decimal made of nines, with an optional minus sign, or -1), it occurs at least
+    `min_count` times and in between `min_share` and `max_share` of the column (at most 5% if
+    it is zero, since more zeros than that are a real class of values), and it lies
+    below the smallest or above the largest of the other values and farther than `far_sd` (3.5, the cutoff of the outlier check)
+    robust standard deviations (1.4826 times the median absolute deviation) from their median.
+    Columns that hold counts, where zero is a real value next to its neighbours, or ordered
+    indexes, are not affected, because zero lies close to the rest of such a column."""
+    import statistics
+    from collections import Counter
+    from .model import Flag
+    rows = [[str(c) for c in r] for r in (table.rows or [])]
+    header = list(table.header or [])
+    flags = []
+    if len(rows) < min_values:
+        return flags
+    width = max(len(r) for r in rows)
+    code_like = _re.compile(r"^(?:0|-1|-?9+(?:\.9+)?)$")
+    for j in range(width):
+        cells = [r[j].strip() for r in rows if j < len(r) and r[j].strip()]
+        nums = []
+        for c in cells:
+            m = _RAW_NUMBER.match(c)
+            if m:
+                nums.append((c, float(m.group(1))))
+        if len(nums) < min_values or len(nums) < 0.95 * len(cells):
+            continue
+        counts = Counter(v for _, v in nums)
+        for v, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+            if n < min_count:
+                break
+            # a zero used as a code is a small minority; a larger share is a real class of zero values
+            limit = 0.05 if v == 0 else max_share
+            if not code_like.match(f"{v:g}") or not (min_share <= n / len(nums) <= limit):
+                continue
+            others = [x for _, x in nums if x != v]
+            if len(others) < min_values // 2:
+                continue
+            med = statistics.median(others)
+            mad = statistics.median([abs(x - med) for x in others])
+            if mad == 0 or not (v < min(others) or v > max(others)):
+                continue
+            sd = 1.4826 * mad
+            if abs(v - med) < far_sd * sd:
+                continue
+            text = next(c for c, x in nums if x == v).lstrip("+")
+            name = header[j] if j < len(header) and str(header[j]).strip() else f"column {j + 1}"
+            flags.append(Flag(
+                type="sentinel_code", table=f"table {getattr(table, 'index_on_page', 0)}", axis="column",
+                coords={"column": name},
+                detail={"value": v, "count": n, "of": len(nums), "others_median": round(med, 4)},
+                strength=float(n), support=n / len(nums),
+                suggestion=f"{name} holds {n} of {len(nums)} values equal to {text}, far from the other values "
+                           f"(median {med:g}); a number may stand for a missing value.",
+            ))
+    return flags
+
+
 def _has_fused_cells(table):
     """True when a cell still holds two separate numbers after repair, so rows are misaligned."""
     from .pdf_ingest import is_fused
@@ -462,7 +527,7 @@ def _analyze_parse(path, parse, expect_flat, source_kind="pdf", detector_seconds
             if copy_flags:
                 res.table_flags.setdefault((page, t.index_on_page, 0), []).extend(copy_flags)
             try:
-                more = score(_replicate_copies(t) + _copied_columns(t) + _gene_name_conversions(t))
+                more = score(_replicate_copies(t) + _copied_columns(t) + _gene_name_conversions(t) + _sentinel_codes(t))
             except Exception:
                 more = []
             if more:
