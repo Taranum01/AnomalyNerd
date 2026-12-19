@@ -55,6 +55,72 @@ class _TableHTMLParser(HTMLParser):
         self._width = width
 
     # -- helpers --------------------------------------------------------------
+    # </td>, </th>, </tr> and the section end tags may all be omitted in HTML,
+    # so a cell or row is also closed by whatever starts next: the following
+    # cell, row or section, the end of the table, or the end of the file.
+    def _close_cell(self):
+        if self._cell is None or self._row is None:
+            self._cell = None
+            return
+        text = " ".join("".join(self._cell).split())
+        colspan, rowspan = self._cell_span
+        # find the next free column, honouring spans carried down from above
+        col = self._col
+        while col in self._spans:
+            col += 1
+        self._check_cells(col + colspan)
+        for dc in range(colspan):
+            if rowspan > 1:
+                # counted down at the END of each following row, so the origin row
+                # itself is not consumed
+                self._spans[col + dc] = (rowspan, text)
+        while len(self._row) <= col + colspan - 1:
+            self._row.append("")
+        for dc in range(colspan):
+            self._row[col + dc] = text
+        self._col = col + colspan
+        self._cell = None
+
+    def _close_row(self):
+        self._close_cell()
+        if self._row is None:
+            return
+        # materialize the row: carried spans fill their columns, blanks elsewhere
+        width = max([len(self._row)] + [c + 1 for c in self._spans] + [0])
+        self._check_cells(width)
+        cells = [""] * width
+        for i, v in enumerate(self._row):
+            cells[i] = v
+        done = []
+        for c in sorted(self._spans):
+            left, text = self._spans[c]
+            if c < width and not cells[c]:
+                cells[c] = text
+            left -= 1
+            if left <= 0:
+                done.append(c)
+            else:
+                self._spans[c] = (left, text)
+        for c in done:
+            del self._spans[c]
+        self._grid.append(cells)
+        self._row = None
+
+    def _close_table(self):
+        self._close_row()
+        self._finished_cells += len(self._grid) * self._width
+        grid = _trim_grid([r for r in self._grid])
+        if grid:
+            self.tables.append(grid)
+        self._grid = None
+        self._spans = None
+        self._table_depth = 0
+
+    def finish(self):
+        """Flush a table still open at the end of the file (a truncated export)."""
+        if self._grid is not None:
+            self._close_table()
+
     def handle_starttag(self, tag, attrs):
         if tag in _SKIP_TAGS:
             self._skip_depth += 1
@@ -71,9 +137,16 @@ class _TableHTMLParser(HTMLParser):
         if self._table_depth == 0 or self._grid is None:
             return
         if tag == "tr":
+            self._close_row()
             self._row = []
             self._col = 0
-        elif tag in ("td", "th") and self._row is not None:
+        elif tag in ("thead", "tbody", "tfoot"):
+            self._close_row()
+        elif tag in ("td", "th"):
+            self._close_cell()
+            if self._row is None:   # a cell with no <tr>: the row is implied
+                self._row = []
+                self._col = 0
             a = dict(attrs)
             try:
                 colspan = max(1, min(1000, int(a.get("colspan", "1"))))
@@ -90,57 +163,17 @@ class _TableHTMLParser(HTMLParser):
         if self._skip_depth:
             return
         if tag == "table":
-            self._table_depth = max(0, self._table_depth - 1)
-            if self._table_depth == 0 and self._grid is not None:
-                self._finished_cells += len(self._grid) * self._width
-                grid = _trim_grid([r for r in self._grid])
-                if grid:
-                    self.tables.append(grid)
-                self._grid = None
-                self._spans = None
+            if self._table_depth <= 1 and self._grid is not None:
+                self._close_table()
+            else:
+                self._table_depth = max(0, self._table_depth - 1)
             return
         if self._table_depth == 0 or self._grid is None:
             return
-        if tag in ("td", "th") and self._cell is not None:
-            text = " ".join("".join(self._cell).split())
-            colspan, rowspan = self._cell_span
-            # find the next free column, honouring spans carried down from above
-            col = self._col
-            while col in self._spans:
-                col += 1
-            self._check_cells(col + colspan)
-            for dc in range(colspan):
-                if rowspan > 1:
-                    # counted down at the END of each following row, so the origin row
-                    # itself is not consumed
-                    self._spans[col + dc] = (rowspan, text)
-            while len(self._row) <= col + colspan - 1:
-                self._row.append("")
-            for dc in range(colspan):
-                self._row[col + dc] = text
-            self._col = col + colspan
-            self._cell = None
-        elif tag == "tr" and self._row is not None:
-            # materialize the row: carried spans fill their columns, blanks elsewhere
-            width = max([len(self._row)] + [c + 1 for c in self._spans] + [0])
-            self._check_cells(width)
-            cells = [""] * width
-            for i, v in enumerate(self._row):
-                cells[i] = v
-            done = []
-            for c in sorted(self._spans):
-                left, text = self._spans[c]
-                if c < width and not cells[c]:
-                    cells[c] = text
-                left -= 1
-                if left <= 0:
-                    done.append(c)
-                else:
-                    self._spans[c] = (left, text)
-            for c in done:
-                del self._spans[c]
-            self._grid.append(cells)
-            self._row = None
+        if tag in ("td", "th"):
+            self._close_cell()
+        elif tag in ("tr", "thead", "tbody", "tfoot"):
+            self._close_row()
 
     def handle_data(self, data):
         if self._skip_depth:
@@ -173,6 +206,7 @@ def parse_html(path: str) -> PdfParse:
     try:
         parser.feed(_read_text(path))
         parser.close()
+        parser.finish()
     except HTMLCellLimitError:
         return PdfParse(path=path, n_pages=0, tables=[], stat_strings=[],
                         notes=[f"expanded HTML table cell limit ({MAX_HTML_CELLS}) exceeded; document not analyzed (no partial results kept)"])

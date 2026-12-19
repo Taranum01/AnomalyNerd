@@ -107,6 +107,52 @@ def test_malformed_html_does_not_crash(tmp_path):
     assert res is not None and res.n_pages >= 0
 
 
+def test_omitted_cell_and_row_end_tags_are_read(tmp_path):
+    # </th>, </td> and </tr> may all be omitted in HTML; a browser shows this
+    # as a 4x2 table, so the reader must not drop it as "no tables found".
+    html = ("<table><tr><th>Method<th>RMSE"
+            "<tr><td>ARIMA<td>86.44"
+            "<tr><td>MethodB<td>48.72"
+            "<tr><td>MethodC<td>51.10</table>")
+    res = parse_html(_write(tmp_path, html))
+    assert len(res.tables) == 1
+    assert res.tables[0].header == ["Method", "RMSE"]
+    assert res.tables[0].rows == [["ARIMA", "86.44"], ["MethodB", "48.72"],
+                                   ["MethodC", "51.10"]]
+
+
+def test_omitted_section_end_tags_are_read(tmp_path):
+    html = ("<table><thead><tr><th>Method<th>RMSE"
+            "<tbody><tr><td>ARIMA<td>86.44"
+            "<tr><td>MethodB<td>48.72</table>")
+    res = parse_html(_write(tmp_path, html))
+    assert len(res.tables) == 1
+    assert res.tables[0].header == ["Method", "RMSE"]
+    assert res.tables[0].rows == [["ARIMA", "86.44"], ["MethodB", "48.72"]]
+
+
+def test_rowspan_survives_omitted_end_tags(tmp_path):
+    html = ("<table><tr><th>Setting<th>Method<th>Score"
+            "<tr><td rowspan=\"2\">low<td>A<td>1.5"
+            "<tr><td>B<td>2.5"
+            "<tr><td>high<td>A<td>3.5</table>")
+    res = parse_html(_write(tmp_path, html))
+    rows = [r for t in res.tables for r in t.rows]
+    assert ["low", "A", "1.5"] in rows
+    assert ["low", "B", "2.5"] in rows
+    assert ["high", "A", "3.5"] in rows
+
+
+def test_table_cut_off_at_end_of_file_is_still_read(tmp_path):
+    # A truncated export (no </table>) still holds the rows that were written.
+    html = ("<table><tr><th>Method</th><th>RMSE</th></tr>"
+            "<tr><td>ARIMA</td><td>86.44</td></tr>"
+            "<tr><td>MethodB</td><td>48.72</td></tr>")
+    res = parse_html(_write(tmp_path, html))
+    assert len(res.tables) == 1
+    assert res.tables[0].rows == [["ARIMA", "86.44"], ["MethodB", "48.72"]]
+
+
 def test_declared_charset_is_honoured(tmp_path):
     p = tmp_path / "latin.html"
     body = ('<html><head><meta charset="iso-8859-1"></head><body>'
