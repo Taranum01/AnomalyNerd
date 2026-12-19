@@ -104,11 +104,11 @@ def main(argv=None):
     except KeyError as e:
         from .ingest import _read_csv_rows
         header, _ = _read_csv_rows(args.csv)
-        print(f"Error: column {e} not found. Available columns: {', '.join(header)}")
-        print("Tip: pass one with --metric, and use --ignore for columns to skip.")
+        print(f"Error: column {e} not found. Available columns: {', '.join(header)}", file=sys.stderr)
+        print("Tip: pass one with --metric, and use --ignore for columns to skip.", file=sys.stderr)
         return 2
     except ValueError as e:
-        print(f"Error: {e}")
+        print(f"Error: {e}", file=sys.stderr)
         return 2
 
     expected = {}
