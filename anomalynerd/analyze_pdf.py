@@ -434,9 +434,28 @@ def analyze_pdf(path: str, expect_flat=None, fused_recovery=None) -> PdfAnalysis
     return _analyze_parse(path, parse, expect_flat, source_kind="pdf")
 
 
+def validate_detector_seconds(detector_seconds) -> float:
+    """Return detector_seconds as a float, or raise ValueError if it is not a usable limit.
+
+    run_bounded enforces the same (0, 300] range, but per metric, where
+    _analyze_parse downgrades the failure to a could_not_check line -- so an
+    invalid limit used to disable every detector while the report still said
+    "no anomalies". Reject it before any parsing instead."""
+    try:
+        seconds = float(detector_seconds)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"detector time limit must be in (0,300] seconds, got {detector_seconds!r}") from None
+    if isinstance(detector_seconds, bool) or not 0 < seconds <= 300:
+        raise ValueError(
+            f"detector time limit must be in (0,300] seconds, got {detector_seconds!r}")
+    return seconds
+
+
 def analyze_source(path: str, expect_flat=None, detector_seconds=4.0, checkpoint_dir=None, fused_recovery=None) -> PdfAnalysis:
     """Analyze a PDF, LaTeX, Word (.docx) or Excel (.xlsx) file, dispatching on extension. LaTeX source gives
     far cleaner table extraction than a compiled PDF, so prefer it when available."""
+    detector_seconds = validate_detector_seconds(detector_seconds)
     low = path.lower()
     if low.endswith((".tex", ".txt")):
         from .latex_ingest import parse_latex
@@ -463,6 +482,7 @@ def analyze_source(path: str, expect_flat=None, detector_seconds=4.0, checkpoint
 
 def _analyze_parse(path, parse, expect_flat, source_kind="pdf", detector_seconds=4.0, checkpoint_dir=None) -> PdfAnalysis:
     """Analyze an already parsed article (PDF or LaTeX). Runs the detectors on each usable table within a time limit, then the statistical checks."""
+    detector_seconds = validate_detector_seconds(detector_seconds)
     res = PdfAnalysis(path=path, parse=parse)
     res.source_kind = source_kind
 
