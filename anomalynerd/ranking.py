@@ -22,9 +22,34 @@ import numpy as np
 POINT_CUT, JUMP_CUT, SHIFT_CUT = 3.5, 4.0, 3.0
 
 
+def _window_median(padded, w, mp):
+    """Median of every length-w window over `padded`, NaN where fewer than `mp` values are present."""
+    n = padded.size - w + 1
+    out = np.full(n, np.nan)
+    step = 20000
+    for start in range(0, n, step):
+        stop = min(n, start + step)
+        win = np.lib.stride_tricks.sliding_window_view(padded[start:stop + w - 1], w)
+        counts = np.sum(~np.isnan(win), axis=1)
+        srt = np.sort(win, axis=1)             # NaN sorts last, so the median lies below `counts`
+        k = np.maximum(counts, 1)
+        rows = np.arange(stop - start)
+        mid = (srt[rows, (k - 1) // 2] + srt[rows, k // 2]) / 2
+        out[start:stop] = np.where(counts >= mp, mid, np.nan)
+    return out
+
+
 def _rolling_median(x, w):
-    import pandas as pd
-    return pd.Series(x).rolling(w, center=True, min_periods=max(3, w // 4)).median().to_numpy()
+    """Median of the w values centred on each position, as a centred rolling median gives it."""
+    left = w // 2
+    padded = np.concatenate([np.full(left, np.nan), x, np.full(w - 1 - left, np.nan)])
+    return _window_median(padded, w, max(3, w // 4))
+
+
+def _trailing_median(x, w):
+    """Median of the last w values up to each position, as a trailing rolling median gives it."""
+    padded = np.concatenate([np.full(w - 1, np.nan), x])
+    return _window_median(padded, w, w // 2)
 
 
 def evidence(values, point_window=51, shift_window=100):
@@ -46,8 +71,7 @@ def evidence(values, point_window=51, shift_window=100):
     w = shift_window
     if n > 3 * w:
         sd = np.median(np.abs(x - np.median(x))) * 1.4826 or (np.std(x) or 1.0)
-        import pandas as pd
-        med = pd.Series(x).rolling(w, min_periods=w // 2).median().to_numpy()
+        med = _trailing_median(x, w)
         before = med                                   # median of x[i-w+1 .. i]
         after = np.roll(med, -w)                       # median of x[i+1 .. i+w]
         d = np.abs(after - before) / sd / SHIFT_CUT
