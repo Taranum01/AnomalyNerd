@@ -48,6 +48,22 @@ def _parse_number(s: str):
     if re.match(r"^[+-]?(?:\d|\.\d)", t2):
         t2 = _FOOTNOTE.sub("", t2).strip()
 
+    # Mean-plus-spread cells: "0.91 ± 0.03" (also ∓, "+/-", "+-", "\pm").
+    # The LaTeX reader already keeps the central value of this shape, and the
+    # bracketed forms below do the same, but CSV/HTML/PDF/office cells reach
+    # here untouched and parsed as missing -- a whole accuracy column read as
+    # None and reported no anomalies. Keep the central value; the original
+    # string remains in each row's _raw field. A spread with no central
+    # value, or a non-numeric spread, stays missing.
+    plus_minus = re.match(
+        r"^(.+?)\s*(?:\u00b1|\u2213|\+/-|\+-|\\pm)\s*"
+        r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[kKMB]?"
+        r"(?:\s*[\u00d7x]\s*10\^\{?-?\d+\}?)?$",
+        t2,
+    )
+    if plus_minus:
+        t2 = plus_minus.group(1).strip()
+
     # Scientific notation appears in papers as 8x10^3, 8×10^{-3}, or
     # 8 \times 10^{-3}. Normalize those forms before the float parse. LaTeX cleaning can
     # leave the multiplication command as whitespace ("8 10^-3"), so accept that shape too.
